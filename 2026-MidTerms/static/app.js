@@ -330,16 +330,24 @@ function extractDistrictInfo(payload) {
 
   const states = geographies.States || [];
   const stateName = states[0]?.NAME;
-  const stateCode = findStateCodeByName(stateName);
+  const stusab = (states[0]?.STUSAB || "").toUpperCase();
+  const stateCode = stusab || findStateCodeByName(stateName);
   if (!stateCode) {
     throw new Error("I found your location, but could not match it to a supported state.");
   }
 
   const congressionalKey =
     Object.keys(geographies).find((key) => key === "119th Congressional Districts") ||
-    Object.keys(geographies).find((key) => key.includes("Congressional Districts"));
+    Object.keys(geographies).find((key) => /Congressional Districts/i.test(key));
   const districtEntries = congressionalKey ? geographies[congressionalKey] || [] : [];
-  const rawDistrict = districtEntries[0]?.CD119 || districtEntries[0]?.CD118 || districtEntries[0]?.DISTRICT;
+  const firstEntry = districtEntries[0] || {};
+  const dynamicCdKey = Object.keys(firstEntry).find((key) => /^CD\d+$/i.test(key));
+  const rawDistrict =
+    firstEntry.CD119
+    ?? firstEntry.CD120
+    ?? firstEntry.CD118
+    ?? (dynamicCdKey ? firstEntry[dynamicCdKey] : undefined)
+    ?? firstEntry.DISTRICT;
 
   if (rawDistrict === undefined || rawDistrict === null) {
     throw new Error("I found your state, but not a congressional district for that location.");
@@ -358,6 +366,21 @@ function extractDistrictInfo(payload) {
 }
 
 async function reverseGeocodeLocation(latitude, longitude) {
+  try {
+    const backendLocation = await fetchJson(
+      `/api/reverse-geocode?${buildQuery({ lat: latitude, lon: longitude })}`
+    );
+    if (backendLocation?.state && backendLocation?.district !== undefined && backendLocation?.district !== null) {
+      return {
+        stateCode: backendLocation.state,
+        stateName: backendLocation.stateName || backendLocation.state,
+        district: String(backendLocation.district),
+      };
+    }
+  } catch (error) {
+    // Fall back to direct Census JSONP if the backend lookup is unavailable.
+  }
+
   const baseUrl = "https://geocoding.geo.census.gov/geocoder/geographies/coordinates";
   const params = new URLSearchParams({
     x: String(longitude),

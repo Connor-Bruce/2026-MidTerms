@@ -1248,16 +1248,22 @@ def fetch_representatives(state: str, district: str | None) -> list[dict[str, An
 
     house_members: list[dict[str, Any]] = []
     if normalized_district is not None:
-        district_members = fetch_all_congress_items(
-            f"/member/congress/{CURRENT_CONGRESS}/{normalized_state}/{normalized_district}",
-            container_name="members",
-            item_name="member",
-            params={"currentMember": "true"},
-        )
-        for item in district_members:
-            parsed = parse_member_list_item(item)
-            if is_house_chamber(parsed.get("chamber")):
-                house_members.append(parsed)
+        lookup_districts = ["0"] if normalized_district == "98" and normalized_state == "DC" else [normalized_district]
+        if normalized_district == "98" and "0" not in lookup_districts:
+            lookup_districts.append("0")
+        for candidate_district in lookup_districts:
+            district_members = fetch_all_congress_items(
+                f"/member/congress/{CURRENT_CONGRESS}/{normalized_state}/{candidate_district}",
+                container_name="members",
+                item_name="member",
+                params={"currentMember": "true"},
+            )
+            for item in district_members:
+                parsed = parse_member_list_item(item)
+                if is_house_chamber(parsed.get("chamber")):
+                    house_members.append(parsed)
+            if house_members:
+                break
 
     selected = sorted(senators, key=lambda member: member.get("listName") or "")
     if house_members:
@@ -1338,6 +1344,87 @@ def fetch_ip_location_payload(ip_address: str | None = None) -> dict[str, Any]:
     return payload
 
 
+def extract_state_from_geographies(geographies: dict[str, Any]) -> tuple[str | None, str | None]:
+    states = geographies.get("States") or []
+    if not states:
+        return None, None
+    first = states[0]
+    state_name = clean_text(first.get("NAME"))
+    stusab = (first.get("STUSAB") or "").strip().upper()
+    state_code = stusab if stusab in SUPPORTED_STATE_CODES else STATE_NAME_TO_CODE.get(state_name or "", None)
+    return state_code, state_name
+
+
+def extract_district_from_geographies(geographies: dict[str, Any]) -> str | None:
+    congressional_key = next(
+        (key for key in geographies.keys() if key == "119th Congressional Districts"),
+        None,
+    ) or next(
+        (key for key in geographies.keys() if "congressional districts" in key.lower()),
+        None,
+    )
+    if not congressional_key:
+        return None
+
+    district_entries = geographies.get(congressional_key) or []
+    if not district_entries:
+        return None
+
+    entry = district_entries[0]
+    for key in ("CD119", "CD120", "CD118", "DISTRICT"):
+        if entry.get(key) is not None:
+            parsed = normalize_district(str(entry.get(key)))
+            if parsed is not None:
+                return parsed
+
+    for key, value in entry.items():
+        if re.fullmatch(r"CD\d+", key, flags=re.IGNORECASE) and value is not None:
+            parsed = normalize_district(str(value))
+            if parsed is not None:
+                return parsed
+
+    return None
+
+
+def fetch_census_geographies(latitude: float, longitude: float) -> dict[str, Any]:
+    last_geographies: dict[str, Any] = {}
+    for vintage in ("Current_Current", "ACS2024_Current"):
+        census_payload = fetch_json_url(
+            "https://geocoding.geo.census.gov/geocoder/geographies/coordinates"
+            f"?x={longitude}&y={latitude}&benchmark=Public_AR_Current&vintage={vintage}&format=json",
+            cache_ttl=60 * 10,
+        )
+        geographies = ((census_payload.get("result") or {}).get("geographies")) or {}
+        if geographies:
+            last_geographies = geographies
+        if extract_district_from_geographies(geographies) is not None:
+            return geographies
+    return last_geographies
+
+
+def build_reverse_geocode_payload(latitude: float, longitude: float) -> dict[str, Any]:
+    if not (-90.0 <= latitude <= 90.0 and -180.0 <= longitude <= 180.0):
+        raise ValueError("Coordinates are out of range.")
+
+    geographies = fetch_census_geographies(latitude, longitude)
+    if not geographies:
+        raise RuntimeError("The reverse geocoder did not return geography data.")
+
+    state_code, state_name = extract_state_from_geographies(geographies)
+    if not state_code:
+        raise ValueError("I found your location, but could not match it to a supported U.S. state.")
+
+    district_code = extract_district_from_geographies(geographies)
+    if district_code is None:
+        raise ValueError("I found your state, but could not map that location to a congressional district.")
+
+    return {
+        "state": state_code,
+        "stateName": state_name or state_code,
+        "district": district_code,
+    }
+
+
 def build_geoip_location_payload() -> dict[str, Any]:
     client_ip = request_client_ip()
     geo_payload = fetch_ip_location_payload(client_ip)
@@ -1353,30 +1440,15 @@ def build_geoip_location_payload() -> dict[str, Any]:
     district_code = None
 
     if geo_payload.get("latitude") and geo_payload.get("longitude"):
-        latitude = str(geo_payload.get("latitude"))
-        longitude = str(geo_payload.get("longitude"))
-        census_payload = fetch_json_url(
-            "https://geocoding.geo.census.gov/geocoder/geographies/coordinates/"
-            f"?x={longitude}&y={latitude}&benchmark=Public_AR_Current&vintage=Current_Current&format=json",
-            cache_ttl=60 * 10,
+        geographies = fetch_census_geographies(
+            float(geo_payload.get("latitude")),
+            float(geo_payload.get("longitude")),
         )
-        geographies = (((census_payload.get("result") or {}).get("geographies")) or {})
-        states = geographies.get("States") or []
-        if states and not state_code:
-            state_name = clean_text(states[0].get("NAME")) or state_name
-            state_code = STATE_NAME_TO_CODE.get(state_name or "", state_code)
-        congressional_key = next(
-            (key for key in geographies.keys() if "Congressional Districts" in key),
-            None,
-        )
-        if congressional_key:
-            district_entries = geographies.get(congressional_key) or []
-            if district_entries:
-                district_code = normalize_district(
-                    district_entries[0].get("CD119")
-                    or district_entries[0].get("CD118")
-                    or district_entries[0].get("DISTRICT")
-                )
+        geo_state_code, geo_state_name = extract_state_from_geographies(geographies)
+        if geo_state_code and not state_code:
+            state_code = geo_state_code
+            state_name = geo_state_name or state_name
+        district_code = extract_district_from_geographies(geographies)
 
     representatives_payload = build_representatives_payload(state=state_code, district=district_code, zip_code=zip_code)
     return {
@@ -1415,7 +1487,10 @@ def member_served_in_context(
             continue
         if (term.get("state") or "").upper() != normalized_state:
             continue
-        if normalized_district and normalize_district(term.get("district")) != normalized_district:
+        term_district = normalize_district(term.get("district"))
+        if normalized_state in {"DC", "PR", "GU", "VI", "AS", "MP"} and normalized_district in {"0", "98"} and term_district in {None, "0", "98"}:
+            return True, True
+        if normalized_district and term_district != normalized_district:
             continue
         return True, True
     return False, True
@@ -2195,6 +2270,16 @@ def api_representatives() -> Any:
 def api_geoip_location() -> Any:
     try:
         return jsonify(build_geoip_location_payload())
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), error_status(exc)
+
+
+@app.get("/api/reverse-geocode")
+def api_reverse_geocode() -> Any:
+    try:
+        latitude = float(query_value("lat"))
+        longitude = float(query_value("lon"))
+        return jsonify(build_reverse_geocode_payload(latitude, longitude))
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)}), error_status(exc)
 

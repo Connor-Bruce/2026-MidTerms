@@ -387,6 +387,12 @@ async function loadLocation(stateCode, districtCode) {
     state: repsPayload.state,
     district: repsPayload.district,
   };
+  if (repsPayload.state) {
+    elements.stateSelect.value = repsPayload.state;
+  }
+  if (repsPayload.district !== undefined && repsPayload.district !== null) {
+    elements.districtInput.value = String(repsPayload.district);
+  }
   appState.representatives = repsPayload.representatives || [];
   renderDelegation();
 
@@ -436,13 +442,24 @@ function extractDistrictInfo(payload, states) {
     throw new Error("DISTRICT LOOKUP FAILED.");
   }
 
-  const stateName = geographies?.States?.[0]?.NAME;
-  const matchedState = states.find((entry) => entry.name === stateName);
-  const districtEntries =
-    geographies["119th Congressional Districts"]
-    || geographies["118th Congressional Districts"]
-    || [];
-  const rawDistrict = districtEntries[0]?.CD119 || districtEntries[0]?.CD118 || districtEntries[0]?.DISTRICT;
+  const stateEntry = geographies?.States?.[0];
+  const stateName = stateEntry?.NAME;
+  const stateAbbrev = (stateEntry?.STUSAB || "").toUpperCase();
+  const matchedState = states.find(
+    (entry) => (stateAbbrev && entry.code === stateAbbrev) || (stateName && entry.name === stateName)
+  );
+  const congressionalKey =
+    Object.keys(geographies).find((key) => key === "119th Congressional Districts")
+    || Object.keys(geographies).find((key) => /congressional districts/i.test(key));
+  const districtEntries = congressionalKey ? (geographies[congressionalKey] || []) : [];
+  const firstEntry = districtEntries[0] || {};
+  const dynamicCdKey = Object.keys(firstEntry).find((key) => /^CD\d+$/i.test(key));
+  const rawDistrict =
+    firstEntry.CD119
+    ?? firstEntry.CD120
+    ?? firstEntry.CD118
+    ?? (dynamicCdKey ? firstEntry[dynamicCdKey] : undefined)
+    ?? firstEntry.DISTRICT;
   const district = normalizeDistrict(rawDistrict);
 
   if (!matchedState?.code || district === "") {
@@ -456,6 +473,22 @@ function extractDistrictInfo(payload, states) {
 }
 
 async function reverseGeocodeLocation(latitude, longitude, states) {
+  try {
+    const backendLocation = await fetchJson("/api/reverse-geocode", {
+      lat: latitude,
+      lon: longitude,
+    });
+    const district = normalizeDistrict(backendLocation?.district);
+    if (backendLocation?.state && district !== "") {
+      return {
+        state: backendLocation.state,
+        district,
+      };
+    }
+  } catch (error) {
+    // Fall back to direct Census JSONP if the backend lookup is unavailable.
+  }
+
   const params = new URLSearchParams({
     x: String(longitude),
     y: String(latitude),
@@ -466,37 +499,69 @@ async function reverseGeocodeLocation(latitude, longitude, states) {
   return extractDistrictInfo(payload, states);
 }
 
+function getBrowserPosition(options) {
+  return new Promise((resolve, reject) => {
+    navigator.geolocation.getCurrentPosition(resolve, reject, options);
+  });
+}
+
+async function getCurrentPositionWithFallback() {
+  if (!navigator.geolocation) {
+    throw new Error("THIS BROWSER DOES NOT SUPPORT GEOLOCATION.");
+  }
+
+  try {
+    return await getBrowserPosition({
+      enableHighAccuracy: true,
+      timeout: 8000,
+      maximumAge: 300000,
+    });
+  } catch (error) {
+    if (error?.code === 2 || error?.code === 3) {
+      return await getBrowserPosition({
+        enableHighAccuracy: false,
+        timeout: 12000,
+        maximumAge: 300000,
+      });
+    }
+    throw error;
+  }
+}
+
 async function handleUseLocation() {
   if (!navigator.geolocation) {
     setStatus("THIS BROWSER DOES NOT SUPPORT GEOLOCATION.");
     return;
   }
 
+  elements.useLocationButton.disabled = true;
+  elements.useLocationButton.textContent = "FINDING...";
   setStatus("REQUESTING YOUR LOCATION...", "location-loading");
 
-  navigator.geolocation.getCurrentPosition(
-    async (position) => {
-      try {
-        const config = await fetchJson("/api/config");
-        const location = await reverseGeocodeLocation(
-          position.coords.latitude,
-          position.coords.longitude,
-          config.states || []
-        );
-        await loadLocation(location.state, location.district);
-      } catch (error) {
-        setStatus(error.message || "LOCATION LOOKUP FAILED.");
-      }
-    },
-    () => {
-      setStatus("LOCATION ACCESS WAS DENIED.");
-    },
-    {
-      enableHighAccuracy: true,
-      timeout: 10000,
-      maximumAge: 300000,
+  try {
+    const position = await getCurrentPositionWithFallback();
+    setStatus("LOOKING UP YOUR DISTRICT...", "location-loading");
+    const config = await fetchJson("/api/config");
+    const location = await reverseGeocodeLocation(
+      position.coords.latitude,
+      position.coords.longitude,
+      config.states || []
+    );
+    await loadLocation(location.state, location.district);
+  } catch (error) {
+    if (error?.code === 1) {
+      setStatus("LOCATION ACCESS WAS DENIED. USE THE MAP ICON TO ENTER STATE + DISTRICT.");
+    } else if (error?.code === 2) {
+      setStatus("LOCATION UNAVAILABLE. USE THE MAP ICON TO ENTER STATE + DISTRICT.");
+    } else if (error?.code === 3) {
+      setStatus("LOCATION REQUEST TIMED OUT. TRY AGAIN OR USE THE MAP ICON.");
+    } else {
+      setStatus(error?.message || "LOCATION LOOKUP FAILED.");
     }
-  );
+  } finally {
+    elements.useLocationButton.disabled = false;
+    elements.useLocationButton.textContent = "USE MY LOCATION";
+  }
 }
 
 function wireEvents() {
